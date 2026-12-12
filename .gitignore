@@ -1,0 +1,5 @@
+/wator
+/wator.exe
+/dist/
+*.test
+*.prof
