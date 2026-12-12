@@ -24,7 +24,12 @@ func main() {
 	flag.Int64Var(&cfg.Seed, "seed", 0, "random seed (0 = random)")
 	benchmark := flag.Bool("benchmark", false, "run headless and report timing")
 	steps := flag.Int("chronons", 2000, "number of steps to run in benchmark mode")
-	scale := flag.Int("scale", 1, "window pixels per cell")
+	scale := flag.Int("scale", 1, "window (or GIF) pixels per cell")
+	gifPath := flag.String("gif", "", "record an animated GIF to this file instead of opening a window")
+	gifFrames := flag.Int("frames", 200, "GIF: number of frames")
+	gifEvery := flag.Int("every", 1, "GIF: simulation steps between frames")
+	gifWarmup := flag.Int("warmup", 100, "GIF: steps to run before the first frame")
+	gifFPS := flag.Int("fps", 20, "GIF: playback frames per second")
 	flag.Parse()
 
 	runtime.GOMAXPROCS(max(cfg.Workers, 1))
@@ -36,6 +41,12 @@ func main() {
 
 	if *benchmark {
 		runBenchmark(world, *steps)
+		return
+	}
+	if *gifPath != "" {
+		if err := writeGIF(world, *gifPath, *gifFrames, *gifEvery, *gifWarmup, *scale, *gifFPS); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	if err := runWindow(world, *scale); err != nil {

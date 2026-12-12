@@ -6,9 +6,8 @@
 ![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white)
 ![Ebiten](https://img.shields.io/badge/rendering-Ebiten-ff6f61)
 
-<!-- TODO: replace with a short recording of the simulation window -->
 <p align="center">
-  <img src="docs/demo.gif" alt="Wa-Tor simulation (recording coming soon)" width="720">
+  <img src="docs/demo.gif" alt="Wa-Tor simulation: one full predator-prey cycle" width="720">
 </p>
 
 Wa-Tor is A. K. Dewdney's 1984 ecosystem model: fish wander and multiply, sharks hunt fish to stay alive, and
@@ -80,6 +79,7 @@ Requires Go 1.25+. On Linux, install Ebiten's [system dependencies](https://ebit
 ```bash
 go run ./cmd/wator                    # open the window
 go run ./cmd/wator -scale 2 -fish 8000 -sharks 1000
+go run ./cmd/wator -gif docs/demo.gif -width 400 -height 250 -scale 2 -frames 150 -every 2   # record a GIF
 ```
 
 | Flag | Meaning | Default |
@@ -92,6 +92,8 @@ go run ./cmd/wator -scale 2 -fish 8000 -sharks 1000
 | `-seed` | Random seed (0 = random) | 0 |
 | `-scale` | Window pixels per cell | 1 |
 | `-benchmark`, `-chronons` | Headless timing run and its length | off, 2000 |
+| `-gif` | Record an animated GIF to this file instead of opening a window | off |
+| `-frames`, `-every`, `-warmup`, `-fps` | GIF length, steps between frames, steps skipped before recording, playback speed | 200, 1, 100, 20 |
 
 ## Tests
 
