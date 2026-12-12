@@ -139,3 +139,26 @@ func BenchmarkStep(b *testing.B) {
 		})
 	}
 }
+
+// Two sharks next to the same fish: only one of them may eat it.
+func TestFishFeedsOnlyOneShark(t *testing.T) {
+	for seed := int64(1); seed <= 20; seed++ {
+		w, _ := New(Config{Width: 3, Height: 1, FishBreed: 1 << 30, SharkBreed: 1 << 30, Starve: 10, Workers: 1, Seed: seed})
+		w.cur[0].Store(&Creature{Species: Shark, Energy: 5})
+		w.cur[1].Store(&Creature{Species: Fish})
+		w.cur[2].Store(&Creature{Species: Shark, Energy: 5})
+		w.Step()
+		var energies []int
+		for i := range w.cur {
+			if c := w.cur[i].Load(); c != nil {
+				if c.Species == Fish {
+					t.Fatalf("seed %d: fish survived next to two sharks", seed)
+				}
+				energies = append(energies, c.Energy)
+			}
+		}
+		if len(energies) != 2 || energies[0]+energies[1] != 10+4 {
+			t.Fatalf("seed %d: shark energies %v, want one fed (10) and one not (4)", seed, energies)
+		}
+	}
+}

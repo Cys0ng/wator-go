@@ -9,13 +9,15 @@
 //
 // # Concurrency design
 //
-// The world is double-buffered: during a step every worker reads only the current
-// grid and writes only the next grid. The grid is split into horizontal strips, one
-// per worker (fork-join with a sync.WaitGroup). Creatures near a strip boundary can
-// target the same cell as a creature handled by another worker, so every write to
-// the next grid is an atomic compare-and-swap from empty: the first creature to
-// claim a cell wins and the loser tries its next direction. No mutexes are needed,
-// and a creature can never be duplicated or overwritten.
+// The world is double-buffered: workers read the current grid and write the next
+// one. The grid is split into horizontal strips, one per worker (fork-join with a
+// sync.WaitGroup). Creatures near a strip boundary can target the same cell as a
+// creature handled by another worker, so every write to the next grid is an atomic
+// compare-and-swap from empty: the first creature to claim a cell wins and the loser
+// tries its next direction. A shark eats by atomically emptying the fish's cell, so
+// a fish can only be eaten once. No mutexes are needed, and a creature can never be
+// duplicated or overwritten. See Step for the two-phase update and how it avoids
+// artefacts at strip boundaries.
 package sim
 
 import (
@@ -133,10 +135,30 @@ func (w *World) Counts() (fish, sharks int) {
 }
 
 // Step advances the simulation by one time step (a "chronon").
+//
+// A step runs in two phases so that every rule sees a consistent world:
+//
+//  1. Fish move and breed; sharks stay where they are.
+//  2. Sharks age, eat, move and breed against the fish positions from phase 1,
+//     then the fish that were not eaten are copied over.
+//
+// Each phase is a parallel sweep over horizontal strips. Inside a strip the rows,
+// and the direction of travel along each row, are shuffled every step: a fixed
+// top-to-bottom sweep would always let the upper of two competing creatures win a
+// cell, and that bias flips at every strip boundary, drawing visible lines.
 func (w *World) Step() {
+	w.phase(0, w.moveFish)
+	w.swap(0)
+	w.phase(1, w.moveSharks)
+	w.phase(2, w.copyFish)
+	w.swap(1)
+	w.step++
+}
+
+// phase runs fn over every row, split into one strip per worker.
+func (w *World) phase(id int, fn func(y int, reverse bool, r *rand.Rand)) {
 	workers := w.cfg.Workers
 	rows := w.cfg.Height / workers
-
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		y0, y1 := i*rows, (i+1)*rows
@@ -144,37 +166,28 @@ func (w *World) Step() {
 			y1 = w.cfg.Height // last strip takes the remainder
 		}
 		// Each worker has its own RNG: a shared one would need a lock.
-		r := rand.New(rand.NewSource(w.baseSeed + int64(w.step)*int64(workers) + int64(i) + 1))
+		seed := w.baseSeed + (int64(w.step)*3+int64(id))*int64(workers) + int64(i) + 1
+		r := rand.New(rand.NewSource(seed))
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			w.updateRows(y0, y1, r)
-		}()
-	}
-	wg.Wait()
-
-	w.cur, w.next = w.next, w.cur
-	w.clearNext(workers, rows)
-	w.step++
-}
-
-// clearNext empties the write buffer for the next step, in parallel strips.
-func (w *World) clearNext(workers, rows int) {
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		lo, hi := i*rows*w.cfg.Width, (i+1)*rows*w.cfg.Width
-		if i == workers-1 {
-			hi = len(w.next)
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := lo; j < hi; j++ {
-				w.next[j].Store(nil)
+			for _, dy := range r.Perm(y1 - y0) {
+				fn(y0+dy, r.Intn(2) == 0, r)
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// swap makes the next grid current and clears the new write buffer in parallel.
+func (w *World) swap(id int) {
+	w.cur, w.next = w.next, w.cur
+	w.phase(10+id, func(y int, _ bool, _ *rand.Rand) {
+		row := w.next[y*w.cfg.Width : (y+1)*w.cfg.Width]
+		for i := range row {
+			row[i].Store(nil)
+		}
+	})
 }
 
 // neighbours returns the indices of the four cells around (x, y), wrapping at the edges.
@@ -193,51 +206,80 @@ func (w *World) claim(i int, c *Creature) bool {
 	return w.next[i].CompareAndSwap(nil, c)
 }
 
-func (w *World) updateRows(y0, y1 int, r *rand.Rand) {
-	for y := y0; y < y1; y++ {
-		for x := 0; x < w.cfg.Width; x++ {
-			here := y*w.cfg.Width + x
-			src := w.cur[here].Load()
-			if src == nil {
-				continue
-			}
-			c := *src // work on a copy; the current grid is read-only
-			c.Age++
-			nb := w.neighbours(x, y)
-			start := r.Intn(4) // random starting direction, then try the rest in order
-
-			switch c.Species {
-			case Fish:
-				if w.moveToWater(here, nb, start, &c, w.cfg.FishBreed) {
-					continue
-				}
-				w.claim(here, &c) // nowhere to go: stay put
-
-			case Shark:
-				c.Energy--
-				if c.Energy <= 0 {
-					continue // starved
-				}
-				// Hunt: move onto a neighbouring fish if no one else claimed it first.
-				ate := false
-				for k := 0; k < 4; k++ {
-					t := nb[(start+k)%4]
-					if prey := w.cur[t].Load(); prey != nil && prey.Species == Fish {
-						c.Energy = w.cfg.Starve
-						if w.claim(t, &c) {
-							w.breed(here, &c, w.cfg.SharkBreed)
-							ate = true
-							break
-						}
-					}
-				}
-				if ate || w.moveToWater(here, nb, start, &c, w.cfg.SharkBreed) {
-					continue
-				}
-				w.claim(here, &c)
-			}
+// eachCell calls fn for every occupied cell of row y, in the given direction.
+func (w *World) eachCell(y int, reverse bool, fn func(x, here int, c *Creature)) {
+	W := w.cfg.Width
+	for k := 0; k < W; k++ {
+		x := k
+		if reverse {
+			x = W - 1 - k
+		}
+		here := y*W + x
+		if c := w.cur[here].Load(); c != nil {
+			fn(x, here, c)
 		}
 	}
+}
+
+// moveFish is phase 1: fish move to free cells and breed; sharks are carried over.
+func (w *World) moveFish(y int, reverse bool, r *rand.Rand) {
+	w.eachCell(y, reverse, func(x, here int, src *Creature) {
+		if src.Species == Shark {
+			w.claim(here, src) // never contested: only empty cells are targeted
+			return
+		}
+		c := *src // the current grid is read-only, so work on a copy
+		c.Age++
+		if !w.moveToWater(here, w.neighbours(x, y), r.Intn(4), &c, w.cfg.FishBreed) {
+			w.claim(here, &c) // nowhere to go: stay put
+		}
+	})
+}
+
+// moveSharks is phase 2a: sharks starve, eat, move and breed.
+//
+// Eating is an atomic compare-and-swap of the prey's cell in the current grid from
+// the fish to empty, so each fish is eaten at most once and feeds exactly one shark.
+func (w *World) moveSharks(y int, reverse bool, r *rand.Rand) {
+	w.eachCell(y, reverse, func(x, here int, src *Creature) {
+		if src.Species != Shark {
+			return
+		}
+		c := *src
+		c.Age++
+		c.Energy--
+		if c.Energy <= 0 {
+			return // starved
+		}
+		nb := w.neighbours(x, y)
+		start := r.Intn(4)
+		for k := 0; k < 4; k++ {
+			t := nb[(start+k)%4]
+			prey := w.cur[t].Load()
+			if prey == nil || prey.Species != Fish || !w.cur[t].CompareAndSwap(prey, nil) {
+				continue
+			}
+			c.Energy = w.cfg.Starve
+			if w.claim(t, &c) { // the cell is free now, unless another shark just moved in
+				w.breed(here, &c, w.cfg.SharkBreed)
+			} else {
+				w.claim(here, &c)
+			}
+			return
+		}
+		if !w.moveToWater(here, nb, start, &c, w.cfg.SharkBreed) {
+			w.claim(here, &c)
+		}
+	})
+}
+
+// copyFish is phase 2b: fish that survived phase 2a keep their cell.
+func (w *World) copyFish(y int, reverse bool, _ *rand.Rand) {
+	w.eachCell(y, reverse, func(_, here int, c *Creature) {
+		if c.Species == Fish {
+			w.claim(here, c)
+		}
+	})
 }
 
 // moveToWater moves c to the first free neighbouring cell, leaving offspring behind

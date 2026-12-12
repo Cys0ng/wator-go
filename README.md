@@ -24,6 +24,7 @@ flowchart LR
     W1 & W2 & Wn -->|"CAS(nil → creature)"| N[(next grid)]
     N --> J[WaitGroup join]
     J --> X[Swap buffers,<br/>clear in parallel]
+    X -.->|phase 1: fish<br/>phase 2: sharks| P
     X --> S2[Step N+1]
 ```
 
@@ -35,6 +36,11 @@ flowchart LR
   another worker. Every write is an atomic `CompareAndSwap(nil, creature)` on the target cell: the first
   claimant wins and the loser tries its next direction. No mutexes, and a creature can never be lost or
   duplicated, which the tests check under the race detector with up to 40 workers.
+- **Two phases per step.** Fish move first; then sharks hunt against the fish's new positions. A shark eats by
+  atomically emptying the fish's cell, so one fish feeds exactly one shark.
+- **No sweep-order artefacts.** A fixed top-to-bottom sweep lets the upper of two competing creatures always
+  win, and that bias flips at every strip boundary, which shows up as horizontal lines in the world. Each worker
+  therefore visits its rows, and the direction along each row, in a fresh random order every step.
 - **Per-worker RNGs.** `math/rand`'s global source is locked internally, so each worker gets its own seeded
   generator.
 
@@ -48,9 +54,9 @@ benchmark CLI are in [`cmd/wator`](cmd/wator).
 
 | Workers | Time | Speed-up |
 | ---: | ---: | ---: |
-| 1 | 23.3 s | 1.00× |
-| 2 | 13.1 s | 1.78× |
-| 4 | 8.7 s | 2.67× |
+| 1 | 30.1 s | 1.00× |
+| 2 | 17.2 s | 1.75× |
+| 4 | 11.7 s | 2.58× |
 
 Scaling falls short of linear because one step is mostly memory traffic (a pass over 540,000 cells, many of them
 empty) rather than computation, so the workers end up competing for memory bandwidth. Earlier measurements of
@@ -89,7 +95,8 @@ go run ./cmd/wator -scale 2 -fish 8000 -sharks 1000
 go test -race ./...
 ```
 
-They cover configuration validation, toroidal wrap-around, breeding and starvation rules, predation, and
+They cover configuration validation, toroidal wrap-around, breeding and starvation rules, predation (including
+one fish never feeding two sharks), and
 conservation of creatures under concurrent updates for 1–40 workers.
 
 ## Project layout
