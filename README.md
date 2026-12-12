@@ -38,9 +38,12 @@ flowchart LR
   duplicated, which the tests check under the race detector with up to 40 workers.
 - **Two phases per step.** Fish move first; then sharks hunt against the fish's new positions. A shark eats by
   atomically emptying the fish's cell, so one fish feeds exactly one shark.
-- **No sweep-order artefacts.** A fixed top-to-bottom sweep lets the upper of two competing creatures always
-  win, and that bias flips at every strip boundary, which shows up as horizontal lines in the world. Each worker
-  therefore visits its rows, and the direction along each row, in a fresh random order every step.
+- **Conflict-free colour classes.** Within a phase, cells are updated in five classes, `(x + 2y) mod 5`, with a
+  barrier between classes. Two cells of one class are at least three steps apart, so they can never compete for
+  the same target cell; conflicts only happen between classes, and all workers resolve them in the same random
+  class order. A plain row-by-row sweep lets earlier rows win every conflict, which draws horizontal streaks
+  (even single-threaded) and flips priority at every strip boundary. The colouring alternates with its mirror
+  image `(x + 3y) mod 5` so it leaves no diagonal texture either.
 - **Per-worker RNGs.** `math/rand`'s global source is locked internally, so each worker gets its own seeded
   generator.
 
@@ -54,12 +57,13 @@ benchmark CLI are in [`cmd/wator`](cmd/wator).
 
 | Workers | Time | Speed-up |
 | ---: | ---: | ---: |
-| 1 | 30.1 s | 1.00× |
-| 2 | 17.2 s | 1.75× |
-| 4 | 11.7 s | 2.58× |
+| 1 | 32.7 s | 1.00× |
+| 2 | 19.2 s | 1.70× |
+| 4 | 15.2 s | 2.15× |
 
-Scaling falls short of linear because one step is mostly memory traffic (a pass over 540,000 cells, many of them
-empty) rather than computation, so the workers end up competing for memory bandwidth. Earlier measurements of
+Scaling falls short of linear for two reasons: a step is mostly memory traffic (passes over 540,000 cells, many
+of them empty) rather than computation, so workers compete for memory bandwidth; and each step has 13 barriers
+(five colour classes per species plus copy and clear passes), which is the price of artefact-free updates. Earlier measurements of
 the original version on an 8-thread machine reached 4.68× at 8 threads.
 
 Reproduce:
